@@ -18,6 +18,14 @@ This repository contains an internal review, not an independent security audit. 
 
 These are source-level test mappings, not claims that an external security reviewer has validated the mitigations.
 
+## Liveness notes
+
+Pool availability depends on Soroban storage TTLs. Instance keys share one TTL; each `LiquidityProvider(Address)` entry has its own persistent TTL. The storage layout, TTL constants, day conversions at 5-second ledgers, and the calls that extend those entries are documented in [State & Soroban Storage Layout](ARCHITECTURE.md#2-state--soroban-storage-layout).
+
+Mutating entrypoints extend the instance TTL. Only `add_liquidity` and a partial `remove_liquidity` extend that provider's persistent TTL. Read-only entrypoints do not extend TTLs. Swaps and admin calls can therefore keep the pool instance live while an inactive provider's position ages toward archival.
+
+If an instance or persistent entry expires, Soroban archives it. Archived entries must be restored before they can be read or written; this contract has no restore helper. Restoration does not apply the contract's `3_888_000`-ledger extension. An archived `LiquidityProvider(Address)` record still represents that provider's shares in `lp_token_supply`, but the provider cannot add, remove, or query the position until the entry is restored. Temporary `ReentrancyLock` entries are deleted on expiry and are removed before a successful mutating invocation returns.
+
 ## Known limitations and trust assumptions
 
 - Fee-on-transfer, rebasing, and non-standard token contracts are unsupported; reserve accounting assumes exact token transfers.

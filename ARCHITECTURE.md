@@ -22,34 +22,79 @@ contracts/amm_pool/
 
 ## 2. State & Soroban Storage Layout
 
-Storage keys are defined by `PoolDataKey` in `contracts/amm_pool/src/types.rs` and managed by `contracts/amm_pool/src/storage.rs`.
+Storage keys are defined by `PoolDataKey` in `contracts/amm_pool/src/types.rs`. Accessors, TTL helpers, and the reentrancy guard live in `contracts/amm_pool/src/storage.rs`. The contract defines no other storage keys.
 
-| Key (`PoolDataKey`) | Storage Type | What It Holds | When Written | TTL Constants & Lifecycle |
-| --- | --- | --- | --- | --- |
-| `PoolInfo` | `Instance` | `PoolInfo` (`token_a`, `token_b`, `reserve_a`, `reserve_b`, `total_liquidity`, `lp_token_supply`) | `initialize`, `add_liquidity`, `remove_liquidity`, `swap_exact_tokens_for_tokens` | `INSTANCE_TTL_THRESHOLD` (~10 days) / `INSTANCE_TTL_EXTEND_TO` (~225 days); extended via `extend_instance_ttl` on every state-mutating call |
-| `LiquidityProvider(Address)` | `Persistent` | `LiquidityPosition` (`amount`, `lp_token_balance`) | `add_liquidity`, `remove_liquidity` (via `write_or_prune_position`) | `PERSISTENT_TTL_THRESHOLD` (~10 days) / `PERSISTENT_TTL_EXTEND_TO` (~225 days); extended on write via `extend_provider_ttl`, pruned when `lp_token_balance == 0` |
-| `Admin` | `Instance` | `Address` (current pool administrator) | `initialize`, `accept_admin` | Shares instance TTL (`INSTANCE_TTL_THRESHOLD` / `INSTANCE_TTL_EXTEND_TO`) |
-| `FeeRate` | `Instance` | `u32` (swap fee rate in basis points, `0..=1_000`, default `30`) | `initialize`, `set_fee_rate` | Shares instance TTL (`INSTANCE_TTL_THRESHOLD` / `INSTANCE_TTL_EXTEND_TO`) |
-| `PendingAdmin` | `Instance` | `Address` (proposed successor administrator) | `propose_admin` (removed in `accept_admin`) | Shares instance TTL (`INSTANCE_TTL_THRESHOLD` / `INSTANCE_TTL_EXTEND_TO`) |
-| `Paused` | `Instance` | `bool` (whether swaps and liquidity additions are paused; defaults to `false` if unset) | `pause`, `unpause` | Shares instance TTL (`INSTANCE_TTL_THRESHOLD` / `INSTANCE_TTL_EXTEND_TO`) |
-| `ReentrancyLock` | `Temporary` | `bool` (`true` while a mutating external-call entrypoint is active) | Set on entry (`enter_non_reentrant`) and removed on exit (`exit_non_reentrant`) of `add_liquidity`, `remove_liquidity`, and `swap_exact_tokens_for_tokens` | None (ephemeral per-invocation guard; explicitly removed before the call returns) |
+All instance keys share one TTL with the contract instance. Each `LiquidityProvider(Address)` entry has its own persistent TTL. Separating those provider records into persistent storage keeps the instance entry constant-sized as the number of liquidity providers grows.
 
-Separating `LiquidityProvider(Address)` into `Persistent` storage ensures the contract's `Instance` entry remains constant-sized regardless of how many liquidity providers participate. Read-only entrypoints (such as `get_pool_info`, `get_swap_quote`, `get_liquidity_position`, `get_admin`, `get_pending_admin`, `get_fee_rate`, and `get_paused`) do not write storage or extend TTLs.
+### Storage keys
 
-### TTL Parameters (`src/storage.rs`)
+| Key (`PoolDataKey`) | Storage type | Value type | Lifecycle |
+| --- | --- | --- | --- |
+| `PoolInfo` | Instance | `PoolInfo` (`token_a: Address`, `token_b: Address`, `reserve_a: i128`, `reserve_b: i128`, `total_liquidity: i128`, `lp_token_supply: i128`) | Written by `initialize` with zero reserves, zero `total_liquidity`, and zero `lp_token_supply`. Updated by `add_liquidity`, `remove_liquidity`, and `swap_exact_tokens_for_tokens` through `write_pool_info`. Never removed. `has_pool_info` treats presence of this key as the initialized flag. Missing key: `read_pool_info` returns `NotInitialized`. |
+| `LiquidityProvider(Address)` | Persistent | `LiquidityPosition` (`amount: i128`, `lp_token_balance: i128`) | Written or updated by `add_liquidity` and by a partial `remove_liquidity` through `write_or_prune_position`. Removed by `write_or_prune_position` when `lp_token_balance == 0` after a full exit. `add_liquidity` and `get_liquidity_position` read through `read_position_or_default`, which returns a zero position when the key is absent. `remove_liquidity` reads through `read_position` and returns `NoLiquidityPosition` when the key is absent. |
+| `Admin` | Instance | `Address` | Written by `initialize` and overwritten by `accept_admin` through `write_admin`. Never removed by contract entrypoints. Missing key: `read_admin` returns `AdminNotSet`. |
+| `FeeRate` | Instance | `u32` (swap fee in basis points) | Written by `initialize` to `DEFAULT_FEE_BPS` (`30`) and updated by `set_fee_rate` through `write_fee_rate`. `set_fee_rate` rejects values above `MAX_FEE_BPS` (`1_000`). Never removed. If the key is unset, `read_fee_rate` returns `DEFAULT_FEE_BPS`. |
+| `PendingAdmin` | Instance | `Address` | Written by `propose_admin` through `write_pending_admin`. A later `propose_admin` overwrites any existing proposal. Removed by `accept_admin` with `env.storage().instance().remove(&PoolDataKey::PendingAdmin)`. Missing key: `read_pending_admin` returns `PendingAdminNotSet`. |
+| `Paused` | Instance | `bool` | Written by `pause` (`true`) and `unpause` (`false`) through `write_paused`. Not written by `initialize`. Never removed. If the key is unset, `is_paused` returns `false`. |
+| `ReentrancyLock` | Temporary | `bool` | Set to `true` by `enter_non_reentrant` at the start of `add_liquidity`, `remove_liquidity`, and `swap_exact_tokens_for_tokens`. Removed by `exit_non_reentrant` before those entrypoints return, including error paths after the guard was acquired. If the key is already `true`, `enter_non_reentrant` returns `Reentrancy`. If the key is unset, the guard treats the value as `false`. |
 
-Assuming Stellar's average ledger close time of **5 seconds per ledger** (`86_400` seconds/day = `17_280` ledgers/day), approximate durations are computed with:
+Read-only entrypoints (`get_pool_info`, `get_swap_quote`, `get_liquidity_position`, `get_admin`, `get_pending_admin`, `get_fee_rate`, and `get_paused`) read storage and do not write keys or extend TTLs.
+
+### TTL constants
+
+`storage.rs` defines four TTL constants. Instance and persistent storage use the same ledger counts:
+
+| Constant | Value (ledgers) | Role |
+| --- | ---: | --- |
+| `INSTANCE_TTL_THRESHOLD` | `172_800` | Bump threshold for instance storage |
+| `INSTANCE_TTL_EXTEND_TO` | `3_888_000` | Target remaining lifetime after an instance bump |
+| `PERSISTENT_TTL_THRESHOLD` | `172_800` | Bump threshold for a persistent provider entry |
+| `PERSISTENT_TTL_EXTEND_TO` | `3_888_000` | Target remaining lifetime after a persistent bump |
+
+`extend_instance_ttl` calls `env.storage().instance().extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_EXTEND_TO)`. `extend_provider_ttl` calls `env.storage().persistent().extend_ttl(key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO)` only when the provider key is present. In the pinned `soroban-sdk` `21.7.7`, `extend_ttl` raises the remaining TTL to `extend_to` only when the current TTL is below `threshold`; otherwise the call is a no-op. One instance bump covers every instance key and the contract instance itself. Persistent bumps apply to one `LiquidityProvider(Address)` key at a time.
+
+Day conversions assume Stellar's average ledger close time of **5 seconds per ledger**. There are `86_400` seconds in a day, which is `86_400 / 5 = 17_280` ledgers per day:
 
 ```text
-days = (ledgers * 5 seconds/ledger) / 86_400 seconds/day
+days = (ledgers × 5 seconds/ledger) / 86_400 seconds/day
 ```
 
-| Constant | Value (ledgers) | Arithmetic (`ledgers * 5 / 86_400`) | Approximate Duration | Applies To |
-| --- | ---: | --- | ---: | --- |
-| `INSTANCE_TTL_THRESHOLD` | `172_800` | `172_800 * 5 / 86_400 = 864_000 / 86_400` | `10` days | Instance storage (`PoolInfo`, `Admin`, `FeeRate`, `PendingAdmin`, `Paused`) |
-| `INSTANCE_TTL_EXTEND_TO` | `3_888_000` | `3_888_000 * 5 / 86_400 = 19_440_000 / 86_400` | `225` days | Instance storage (`PoolInfo`, `Admin`, `FeeRate`, `PendingAdmin`, `Paused`) |
-| `PERSISTENT_TTL_THRESHOLD` | `172_800` | `172_800 * 5 / 86_400 = 864_000 / 86_400` | `10` days | Persistent storage (`LiquidityProvider(Address)`) |
-| `PERSISTENT_TTL_EXTEND_TO` | `3_888_000` | `3_888_000 * 5 / 86_400 = 19_440_000 / 86_400` | `225` days | Persistent storage (`LiquidityProvider(Address)`) |
+| Constant | Ledgers | Arithmetic | Duration |
+| --- | ---: | --- | ---: |
+| `INSTANCE_TTL_THRESHOLD` | `172_800` | `172_800 × 5 / 86_400 = 864_000 / 86_400` | `10` days |
+| `INSTANCE_TTL_EXTEND_TO` | `3_888_000` | `3_888_000 × 5 / 86_400 = 19_440_000 / 86_400` | `225` days |
+| `PERSISTENT_TTL_THRESHOLD` | `172_800` | `172_800 × 5 / 86_400 = 864_000 / 86_400` | `10` days |
+| `PERSISTENT_TTL_EXTEND_TO` | `3_888_000` | `3_888_000 × 5 / 86_400 = 19_440_000 / 86_400` | `225` days |
+
+The host may clamp an extension to the network maximum TTL. The figures above are the contract's requested threshold and target, converted at 5-second ledgers.
+
+### Which calls extend TTLs
+
+| Entrypoint | Instance TTL (`extend_instance_ttl`) | Persistent TTL (`extend_provider_ttl`) |
+| --- | --- | --- |
+| `initialize` | Yes, after writing `PoolInfo`, `Admin`, and `FeeRate` | No |
+| `set_fee_rate` | Yes | No |
+| `propose_admin` | Yes | No |
+| `accept_admin` | Yes, after writing `Admin` and removing `PendingAdmin` | No |
+| `pause` / `unpause` | Yes | No |
+| `add_liquidity` | Yes | Yes, for that provider, after `write_or_prune_position` stores a non-zero position |
+| `remove_liquidity` | Yes | Yes on a partial exit that rewrites the position; no bump after a full exit that prunes the key |
+| `swap_exact_tokens_for_tokens` | Yes | No |
+| Read-only getters, including `get_swap_quote` and `get_liquidity_position` | No | No |
+
+A swap or admin call can keep the pool instance live while an inactive provider's persistent position continues to age. Provider TTLs move only when that provider's position is written.
+
+### Expiry, archival, and restoration
+
+Each live entry has a remaining TTL measured in ledgers. If that TTL is not extended and reaches zero:
+
+- **Instance** entries (`PoolInfo`, `Admin`, `FeeRate`, `PendingAdmin`, `Paused`) are archived together with the contract instance. While the instance is archived, invocations that need instance state cannot proceed until the instance is restored. After restoration, every instance key is available again with the same stored values.
+- **Persistent** `LiquidityProvider(Address)` entries are archived independently of the instance. An archived position still represents that provider's LP claim: `lp_token_supply` in `PoolInfo` continues to include those shares. The contract cannot read an archived position until that entry has been restored as part of the transaction, so `add_liquidity`, `remove_liquidity`, and `get_liquidity_position` cannot treat it as a live record. An archived key is not a missing key, and `read_position_or_default` does not return a zero position for an unrestored archived entry.
+- **Temporary** `ReentrancyLock` entries are deleted on expiry and cannot be restored. Successful `add_liquidity`, `remove_liquidity`, and `swap_exact_tokens_for_tokens` calls remove the lock before returning, so the lock is an in-invocation guard rather than a long-lived record.
+
+This contract never calls a restore helper. Restoration is a Soroban ledger operation: a transaction restores archived instance or persistent entries (automatically when they are included in the restore list, or with `RestoreFootprintOp`) before the contract runs. If an archived entry is in the footprint and is not restored, the transaction fails before contract logic executes. Restoration makes the entry live again at the network minimum TTL. It does not apply `INSTANCE_TTL_EXTEND_TO` or `PERSISTENT_TTL_EXTEND_TO`. A later mutating call that reaches `extend_ttl` is what bumps remaining lifetime toward `3_888_000` ledgers once the TTL has fallen below `172_800`. Reads, writes, and restoration alone do not extend TTL.
+
+See the [liveness notes](SECURITY.md#liveness-notes) in `SECURITY.md` for the operational consequences of these TTLs.
 
 ## 3. Core AMM Mathematics (`src/math.rs`)
 
